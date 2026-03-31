@@ -191,36 +191,22 @@ python train.py \
 得到完整模型参数后，会进行两段式infer，输入为处理后的数据，输出为liver_mask, tumor_mask, 3class_mask
 ```bash
 # 有标注时，先进行裁剪，在进行tumor分割
+export OUT_EVAL=train_logs/eval_v2
+# 1) liver 推理（保存 pred+prob）
 python infer.py \
   --preproc_dir $PREPROC_DIR \
-  --out_dir /home/my/data/liver_data/eval_outputs/pred_liver_for_tumor_val \
-  --ckpt_coarse train_logs/liver_coarse/liver_best.pth \
-  --ckpt_refine train_logs/liver_refine/liver_best.pth \
-  --bbox_margin 24 \
-  --save_prob
-
-python eval_tumor_full.py \
-  --preproc_dir $PREPROC_DIR \
-  --liver_dir /home/my/data/liver_data/eval_outputs/pred_liver_for_tumor_val \
-  --ckpt_tumor train_logs/lits_tumor_attn/tumor_best.pth \
-  --out_dir /home/my/data/liver_data/eval_outputs/tumor_val \
-  --split val --train_ratio 0.8 --seed 0 \
+  --out_dir $OUT_EVAL/pred_liver \
+  --ckpt_coarse train_logs/liver_coarse_v2/liver_best.pth \
+  --ckpt_refine train_logs/liver_refine_v2/liver_best.pth \
   --patch_size 96 160 160 --stride 48 80 80 \
   --bbox_margin 24 \
   --thr 0.5 \
-  --min_cc 5
-
-# 先在 LiTS 上跑 tumor prob
-python infer_tumor_full.py \
-  --preproc_dir $PREPROC_DIR \
-  --out_dir train_logs/tumor_val_prob \
-  --ckpt_tumor train_logs/lits_tumor_attn/tumor_best.pth \
-  --liver_dir train_logs/pred_liver_for_tumor \
-  --patch_size 96 160 160 --stride 48 80 80 \
-  --bbox_margin 24 \
-  --liver_bbox_from union --liver_prob_thr 0.10 \
-  --tumor_prior_type prob \
   --save_prob
+
+python eval_liver_from_pred.py \
+  --preproc_dir $PREPROC_DIR \
+  --pred_liver_dir $OUT_EVAL/pred_liver \
+  --out_csv $OUT_EVAL/liver_val_metrics.csv
 
 # 在 val 上自动搜索后处理参数
 python tune_tumor_postprocess.py \
@@ -232,14 +218,17 @@ python tune_tumor_postprocess.py \
   --out_json best_tumor_postprocess.json
 
 # 用该 json 在 LiTS val 上评估
+# 3) tumor Dice（val split）
 python eval_tumor_full.py \
   --preproc_dir $PREPROC_DIR \
-  --ckpt_tumor train_logs/lits_tumor_attn/tumor_best.pth \
-  --liver_dir train_logs/pred_liver_for_tumor \
+  --ckpt_tumor train_logs/tumor_mednext_v2/tumor_best.pth \
+  --liver_dir $OUT_EVAL/pred_liver \
+  --out_dir $OUT_EVAL/eval_tumor \
   --split val --train_ratio 0.8 --seed 0 \
   --patch_size 96 160 160 --stride 48 80 80 \
   --bbox_margin 24 \
-  --postprocess_json train_logs/tumor_val_prob/best_tumor_postprocess_stage2.json \
+  --postprocess_json train_logs/tumor_val_prob/best_tumor_postprocess.json \
+  --save_npy
 
 # GT数据测上限
 python eval_tumor_full.py \
@@ -262,25 +251,33 @@ export LIVER_OUT=$OUT_ROOT/pred_liver
 export TUMOR_OUT=$OUT_ROOT/pred_tumor
 
 # liver（coarse->refine）
+export MY_PREPROC_DIR=/home/my/data/liver_data/self_data/prepocessed_data
+export OUT_SELF=/home/my/data/liver_data/my_eval_outs/v2
+
+# 1) liver
 python infer.py \
   --preproc_dir $MY_PREPROC_DIR \
-  --out_dir $LIVER_OUT \
-  --ckpt_coarse train_logs/liver_coarse/liver_best.pth \
-  --ckpt_refine train_logs/liver_refine/liver_best.pth \
+  --out_dir $OUT_SELF/pred_liver \
+  --ckpt_coarse train_logs/liver_coarse_v2/liver_best.pth \
+  --ckpt_refine train_logs/liver_refine_v2/liver_best.pth \
+  --patch_size 96 160 160 --stride 48 80 80 \
   --bbox_margin 24 \
+  --thr 0.5 \
   --save_prob
 
+# 2) tumor（输出 tumor_pred + pred_seg 给 Slicer）
 python infer_tumor_full.py \
   --preproc_dir $MY_PREPROC_DIR \
-  --out_dir $TUMOR_OUT \
-  --ckpt_tumor train_logs/tumor_mednext/tumor_best.pth \
-  --liver_dir $LIVER_OUT \
+  --out_dir $OUT_SELF/pred_tumor \
+  --ckpt_tumor train_logs/tumor_mednext_v2/tumor_best.pth \
+  --liver_dir $OUT_SELF/pred_liver \
   --patch_size 96 160 160 --stride 48 80 80 \
   --bbox_margin 24 \
   --liver_bbox_from union --liver_prob_thr 0.10 \
   --tumor_prior_type prob \
   --postprocess_json train_logs/tumor_val_prob/best_tumor_postprocess_stage2.json \
-  --save_prob
+  --save_prob \
+  --save_seg
 
 # 无label的分割体素统计
 python eval_unlabeled_qc.py \
@@ -288,14 +285,22 @@ python eval_unlabeled_qc.py \
   --pred_tumor_dir /home/my/data/liver_data/my_eval_outs/pred_tumor \
   --out_csv /home/my/data/liver_data/my_eval_outs/qc_summary.csv
 
-# 有label进行统计计算
-python eval_personal_liver_tumor.py \
+# liver dice（例如 liver_label=2, tumor_label=1）
+python eval_liver_from_pred.py \
   --preproc_dir $MY_PREPROC_DIR/seg_data \
-  --pred_liver_dir /home/my/data/liver_data/my_eval_outs/pred_liver \
-  --pred_tumor_dir /home/my/data/liver_data/my_eval_outs/pred_tumor \
+  --pred_liver_dir $OUT_SELF/pred_liver \
   --liver_label 2 \
   --tumor_label 1 \
-  --out_csv /home/my/data/liver_data/my_eval_outs/metrics_labeled_only.csv
+  --liver_include_tumor 1 \
+  --out_csv $OUT_SELF/self_liver_metrics.csv
+
+# tumor dice（同样 label 映射）
+python eval_tumor_full.py \
+  --preproc_dir $MY_PREPROC_DIR/seg_data \
+  --ckpt_tumor train_logs/tumor_mednext_v2/tumor_best.pth \
+  --liver_dir $OUT_SELF/pred_liver \
+  --split all \
+  --liver_label 2 --tumor_label 1 --liver_include_tumor 1
 ```
 
 查看训练曲线：
@@ -350,10 +355,9 @@ PREPROC_DIR=//home/my/data/liver_data/self_data/prepocessed_data
 ```bash
 python export_nrrd.py \
     --orig_ct /home/my/data/liver_data/self_data/RAS_CT/1_RAS.nrrd \
-    --seg_npy /home/my/data/liver_data/my_eval_outs/pred_seg/my_case001_pred_seg.npy \
+    --seg_npy /home/my/data/liver_data/my_eval_outs/v2/pred_tumor/my_case001_pred_seg.npy \
     --spacing 1.0 0.767578125 0.767578125 \
-    --out_seg /home/my/data/liver_data/my_eval_outs/slicer/my_case001_seg_on_orig.nrrd \
-    --flip_z
+    --out_seg /home/my/data/liver_data/my_eval_outs/slicer/my_case001_seg_on_orig.nrrd
 ```
 
 记录新编号与原编号关系：

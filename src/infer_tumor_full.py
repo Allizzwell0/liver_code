@@ -3,17 +3,14 @@
 """
 Full-volume tumor inference with sliding window, using liver predictions to define ROI bbox.
 
-Inputs:
-  - preproc_dir: nnUNetv2-preprocessed LiTS-style .b2nd volumes
-  - ckpt_tumor: tumor segmentation model
-  - liver_dir: directory containing liver predictions from infer.py:
-      <case>_pred_liver.npy (0/1) and optionally <case>_prob_liver.npy (0..1)
-
 Outputs (per case):
   - <out_dir>/<case>_tumor_pred.npy  (uint8 0/1, Z,Y,X)
   - <out_dir>/<case>_tumor_prob.npy  (float32 0..1, Z,Y,X)  [if --save_prob]
+  - <out_dir>/<case>_pred_seg.npy    (uint8 labelmap 0/1/2) [if --save_seg]
 
-Postprocess can be tuned by tune_tumor_postprocess.py (JSON) or set via CLI.
+Key updates:
+- robust state_dict loading (module./net. prefixes)
+- --no_postprocess option (direct argmax)
 """
 
 from __future__ import annotations
@@ -45,24 +42,30 @@ def parse_args():
     p.add_argument("--stride", type=int, nargs=3, default=[48, 80, 80])
 
     p.add_argument("--bbox_margin", type=int, default=24)
+
     p.add_argument("--tumor_prior_type", type=str, default="prob", choices=["prob", "mask"],
-                   help="if tumor model expects 2 channels, use liver prob or liver mask as prior channel")
+                   help="if tumor model expects 2ch input, use liver prior as prob or mask")
+
     p.add_argument("--liver_bbox_from", type=str, default="mask", choices=["mask", "prob", "union"])
     p.add_argument("--liver_prob_thr", type=float, default=0.1)
 
-    # postprocess (if postprocess_json provided, it overrides these)
     p.add_argument("--postprocess_json", type=str, default=None)
-    p.add_argument("--thr", type=float, default=0.5, help="fixed threshold; set -1 to enable hysteresis mode")
+    p.add_argument("--no_postprocess", action="store_true", help="直接 argmax 输出，不做任何后处理")
+
+    # CLI postprocess (used if no json)
+    p.add_argument("--thr", type=float, default=0.425)
     p.add_argument("--use_hysteresis", type=int, default=0, choices=[0, 1])
     p.add_argument("--q_high", type=float, default=99.5)
     p.add_argument("--seed_floor", type=float, default=0.5)
     p.add_argument("--low_ratio", type=float, default=0.5)
     p.add_argument("--low_floor", type=float, default=0.2)
-    p.add_argument("--min_cc", type=int, default=20)
-    p.add_argument("--tubular_aspect", type=float, default=10.0)
-    p.add_argument("--tubular_thickness", type=int, default=5)
+    p.add_argument("--min_cc", type=int, default=50)
+    p.add_argument("--tubular_aspect", type=float, default=0.0)
+    p.add_argument("--tubular_thickness", type=int, default=0)
 
     p.add_argument("--save_prob", action="store_true")
+    p.add_argument("--save_seg", action="store_true", help="save combined seg012 (0 bg / 1 liver / 2 tumor)")
+    p.add_argument("--use_amp", type=int, default=1, choices=[0, 1])
     return p.parse_args()
 
 
@@ -85,13 +88,8 @@ def pad_to_min(volume: torch.Tensor, patch: Tuple[int, int, int]) -> Tuple[torch
     return volume, (Z, Y, X)
 
 
-def sliding_window_prob(
-    volume: torch.Tensor,  # (1,C,Z,Y,X)
-    model: torch.nn.Module,
-    patch_size: Tuple[int, int, int],
-    stride: Tuple[int, int, int],
-    num_classes: int,
-) -> torch.Tensor:
+@torch.inference_mode()
+def sliding_window_prob(volume, model, patch_size, stride, num_classes, use_amp: bool):
     model.eval()
     volume, orig = pad_to_min(volume, patch_size)
     _, _, Z, Y, X = volume.shape
@@ -111,20 +109,47 @@ def sliding_window_prob(
     if x_starts[-1] + px < X:
         x_starts.append(X - px)
 
-    with torch.no_grad():
-        for z0 in z_starts:
-            for y0 in y_starts:
-                for x0 in x_starts:
-                    patch = volume[:, :, z0:z0+pz, y0:y0+py, x0:x0+px]
+    for z0 in z_starts:
+        for y0 in y_starts:
+            for x0 in x_starts:
+                patch = volume[:, :, z0:z0+pz, y0:y0+py, x0:x0+px]
+                with torch.amp.autocast('cuda', enabled=use_amp):
                     out = model(patch)
                     logits = get_logits(out)
                     probs = torch.softmax(logits, dim=1)[0]
-                    prob[:, z0:z0+pz, y0:y0+py, x0:x0+px] += probs
-                    w[:, z0:z0+pz, y0:y0+py, x0:x0+px] += 1.0
+                prob[:, z0:z0+pz, y0:y0+py, x0:x0+px] += probs
+                w[:, z0:z0+pz, y0:y0+py, x0:x0+px] += 1.0
 
     prob = prob / torch.clamp_min(w, 1.0)
     oZ, oY, oX = orig
     return prob[:, :oZ, :oY, :oX]
+
+
+def load_case_b2nd(preproc_dir: Path, case_id: str) -> np.ndarray:
+    data_b = blosc2.open(urlpath=str(preproc_dir / f"{case_id}.b2nd"), mode="r", dparams={"nthreads": 1})
+    img = data_b[:].astype(np.float32)
+    return img
+
+
+def list_case_ids(preproc_dir: Path) -> List[str]:
+    return [p.stem for p in sorted(preproc_dir.glob("*.pkl"))]
+
+
+def _load_liver_from_dir(liver_dir: Path, case_id: str):
+    m = None
+    p = liver_dir / f"{case_id}_pred_liver.npy"
+    if p.is_file():
+        m = np.load(p).astype(np.uint8)
+    else:
+        p2 = liver_dir / f"{case_id}_liver_pred.npy"
+        if p2.is_file():
+            m = np.load(p2).astype(np.uint8)
+
+    prob = None
+    pprob = liver_dir / f"{case_id}_prob_liver.npy"
+    if pprob.is_file():
+        prob = np.load(pprob).astype(np.float32)
+    return m, prob
 
 
 def bbox_from_mask(mask: np.ndarray, margin: int) -> Optional[Tuple[int, int, int, int, int, int]]:
@@ -143,18 +168,6 @@ def bbox_from_mask(mask: np.ndarray, margin: int) -> Optional[Tuple[int, int, in
     return z0, z1, y0, y1, x0, x1
 
 
-def load_case_b2nd(preproc_dir: Path, case_id: str) -> np.ndarray:
-    dparams = {"nthreads": 1}
-    data_file = preproc_dir / f"{case_id}.b2nd"
-    data_b = blosc2.open(urlpath=str(data_file), mode="r", dparams=dparams)
-    img = data_b[:].astype(np.float32)  # (C,Z,Y,X)
-    return img
-
-
-def list_case_ids(preproc_dir: Path) -> List[str]:
-    return [p.stem for p in sorted(preproc_dir.glob("*.pkl"))]
-
-
 def load_model(ckpt_path: str, device: torch.device) -> Tuple[torch.nn.Module, dict]:
     ckpt = torch.load(ckpt_path, map_location=device)
     in_channels = int(ckpt.get("in_channels", 1))
@@ -170,7 +183,7 @@ def load_model(ckpt_path: str, device: torch.device) -> Tuple[torch.nn.Module, d
         in_channels=in_channels,
         num_classes=num_classes,
         base_filters=32,
-        dropout_p=0.0,
+        dropout_p=float(ckpt.get("dropout_p", 0.0)),
         use_coords=use_coords,
         use_sdf_head=use_sdf_head,
         backbone=backbone,
@@ -178,96 +191,22 @@ def load_model(ckpt_path: str, device: torch.device) -> Tuple[torch.nn.Module, d
         mednext_expansion=mednext_expansion,
         mednext_blocks=mednext_blocks,
     ).to(device)
-    model.load_state_dict(ckpt["model_state"], strict=True)
+
+    # robust state_dict loading
+    sd = ckpt["model_state"]
+    if any(k.startswith("module.") for k in sd.keys()):
+        sd = {k.replace("module.", "", 1): v for k, v in sd.items()}
+    model_has_net = any(k.startswith("net.") for k in model.state_dict().keys())
+    sd_has_net = any(k.startswith("net.") for k in sd.keys())
+    if model_has_net and (not sd_has_net):
+        sd = {("net." + k): v for k, v in sd.items()}
+    elif (not model_has_net) and sd_has_net:
+        sd = {k.replace("net.", "", 1): v for k, v in sd.items()}
+
+    model.load_state_dict(sd, strict=True)
     model.eval()
-    meta = dict(in_channels=in_channels, num_classes=num_classes, use_coords=use_coords, use_sdf_head=use_sdf_head,
-                backbone=backbone, mednext_k=mednext_k, mednext_expansion=mednext_expansion, mednext_blocks=mednext_blocks)
+    meta = dict(in_channels=in_channels, num_classes=num_classes, tumor_prior_type=str(ckpt.get("tumor_prior_type", "prob")))
     return model, meta
-
-
-def load_liver_outputs(
-    liver_dir: Path,
-    case_id: str,
-    shape_zyx: Tuple[int, int, int],
-    src: str,
-    thr: float
-) -> Tuple[np.ndarray, Optional[np.ndarray]]:
-    """
-    Returns:
-      liver_bbox_mask (uint8 0/1, Z,Y,X), and liver_prob (float32, Z,Y,X) if exists.
-    """
-    mask = None
-    for name in [f"{case_id}_pred_liver.npy", f"{case_id}_liver_pred.npy"]:
-        p = liver_dir / name
-        if p.is_file():
-            mask = (np.load(p) > 0).astype(np.uint8)
-            break
-    prob = None
-    for name in [f"{case_id}_prob_liver.npy", f"{case_id}_liver_prob.npy"]:
-        p = liver_dir / name
-        if p.is_file():
-            prob = np.load(p).astype(np.float32)
-            break
-
-    Z, Y, X = shape_zyx
-    if mask is not None:
-        mask = mask[:Z, :Y, :X]
-        if mask.shape != shape_zyx:
-            pad = np.zeros(shape_zyx, dtype=np.uint8)
-            zz, yy, xx = mask.shape
-            pad[:zz, :yy, :xx] = mask
-            mask = pad
-    if prob is not None:
-        prob = prob[:Z, :Y, :X]
-        if prob.shape != shape_zyx:
-            pad = np.zeros(shape_zyx, dtype=np.float32)
-            zz, yy, xx = prob.shape
-            pad[:zz, :yy, :xx] = prob
-            prob = pad
-
-    if mask is None and prob is None:
-        return np.zeros(shape_zyx, dtype=np.uint8), None
-
-    src = src.lower().strip()
-    if src not in ["mask", "prob", "union"]:
-        src = "mask"
-
-    if src == "mask":
-        bbox_mask = mask if mask is not None else (prob >= float(thr)).astype(np.uint8)
-    elif src == "prob":
-        if prob is None:
-            bbox_mask = mask if mask is not None else np.zeros(shape_zyx, dtype=np.uint8)
-        else:
-            bbox_mask = (prob >= float(thr)).astype(np.uint8)
-    else:
-        m0 = mask if mask is not None else np.zeros(shape_zyx, dtype=np.uint8)
-        if prob is None:
-            bbox_mask = m0
-        else:
-            pm = (prob >= float(thr)).astype(np.uint8)
-            bbox_mask = ((m0 > 0) | (pm > 0)).astype(np.uint8)
-
-    return bbox_mask.astype(np.uint8), prob
-
-
-def build_cfg(args) -> TumorPostprocessConfig:
-    if args.postprocess_json:
-        j = json.loads(Path(args.postprocess_json).read_text(encoding="utf-8"))
-        cfg_dict = j.get("cfg", j)
-        return TumorPostprocessConfig(**cfg_dict)
-
-    cfg = TumorPostprocessConfig(
-        thr=float(args.thr),
-        use_hysteresis=bool(args.use_hysteresis),
-        q_high=float(args.q_high),
-        seed_floor=float(args.seed_floor),
-        low_ratio=float(args.low_ratio),
-        low_floor=float(args.low_floor),
-        min_cc=int(args.min_cc),
-        tubular_aspect=float(args.tubular_aspect),
-        tubular_thickness=int(args.tubular_thickness),
-    )
-    return cfg
 
 
 def main():
@@ -275,16 +214,39 @@ def main():
     blosc2.set_nthreads(1)
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    print("Using device:", device)
+    use_amp = bool(args.use_amp) and (device.type == "cuda")
+    print("Using device:", device, "use_amp=", use_amp)
 
     preproc_dir = Path(args.preproc_dir)
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-
     liver_dir = Path(args.liver_dir)
+
     model, meta = load_model(args.ckpt_tumor, device)
-    cfg = build_cfg(args)
-    print("[Tumor] postprocess cfg:", cfg)
+    tumor_in_ch = int(meta["in_channels"])
+    print(f"=> Tumor ckpt={args.ckpt_tumor}")
+    print(f"   tumor_in_ch={tumor_in_ch}")
+
+    # postprocess cfg
+    cfg = None
+    if (not args.no_postprocess):
+        if args.postprocess_json:
+            j = json.load(open(args.postprocess_json, "r", encoding="utf-8"))
+            cfgd = j["cfg"] if isinstance(j, dict) and ("cfg" in j) else j
+            cfg = TumorPostprocessConfig(**cfgd)
+        else:
+            cfg = TumorPostprocessConfig(
+                thr=float(args.thr),
+                use_hysteresis=bool(args.use_hysteresis),
+                q_high=float(args.q_high),
+                seed_floor=float(args.seed_floor),
+                low_ratio=float(args.low_ratio),
+                low_floor=float(args.low_floor),
+                min_cc=int(args.min_cc),
+                tubular_aspect=float(args.tubular_aspect),
+                tubular_thickness=int(args.tubular_thickness),
+            )
+        print("[Tumor] postprocess cfg:", cfg)
 
     patch_size = tuple(args.patch_size)
     stride = tuple(args.stride)
@@ -293,47 +255,70 @@ def main():
     print(f"Found {len(case_ids)} case(s).")
 
     for case_id in tqdm(case_ids, desc="Infer-Tumor", unit="case"):
-        img = load_case_b2nd(preproc_dir, case_id)  # (C,Z,Y,X)
-        C, Z, Y, X = img.shape
+        img_np = load_case_b2nd(preproc_dir, case_id)  # (C,Z,Y,X)
+        Z, Y, X = img_np.shape[1:]
 
-        # liver bbox mask
-        liver_bbox_mask, liver_prob = load_liver_outputs(liver_dir, case_id, (Z, Y, X), args.liver_bbox_from, args.liver_prob_thr)
-        b = bbox_from_mask(liver_bbox_mask, margin=int(args.bbox_margin))
+        liver_pred, liver_prob = _load_liver_from_dir(liver_dir, case_id)
+        if liver_pred is None:
+            raise FileNotFoundError(f"Missing liver_pred for {case_id} in {liver_dir}")
+
+        liver_pred = liver_pred[:Z, :Y, :X].astype(np.uint8)
+        if liver_prob is not None:
+            liver_prob = liver_prob[:Z, :Y, :X].astype(np.float32)
+
+        # bbox source
+        if args.liver_bbox_from == "mask" or liver_prob is None:
+            liver_for_bbox = liver_pred
+        elif args.liver_bbox_from == "prob":
+            liver_for_bbox = (liver_prob >= float(args.liver_prob_thr)).astype(np.uint8)
+        else:  # union
+            liver_for_bbox = ((liver_pred > 0) | (liver_prob >= float(args.liver_prob_thr))).astype(np.uint8)
+
+        b = bbox_from_mask(liver_for_bbox, margin=int(args.bbox_margin))
         if b is None:
-            b = (0, Z - 1, 0, Y - 1, 0, X - 1)
-        z0, z1, y0, y1, x0, x1 = b
-
-        # crop ROI for inference
-        roi = img[:, z0:z1+1, y0:y1+1, x0:x1+1]  # (C,z,y,x)
-
-        in_ch = int(meta["in_channels"])
-        if in_ch == 1:
-            in_roi = roi
+            tumor_pred = np.zeros((Z, Y, X), dtype=np.uint8)
+            tumor_prob = np.zeros((Z, Y, X), dtype=np.float32)
         else:
-            # add liver prior channel
-            if (args.tumor_prior_type == "prob") and (liver_prob is not None):
-                prior_full = liver_prob
-                prior_roi = prior_full[z0:z1+1, y0:y1+1, x0:x1+1][None, ...].astype(np.float32)
+            z0, z1, y0, y1, x0, x1 = b
+            img_roi = img_np[:, z0:z1+1, y0:y1+1, x0:x1+1]  # (C,z,y,x)
+
+            # build tumor input
+            if tumor_in_ch == 1:
+                in_roi = img_roi
             else:
-                prior_roi = liver_bbox_mask[z0:z1+1, y0:y1+1, x0:x1+1][None, ...].astype(np.float32)
-            in_roi = np.concatenate([roi, prior_roi], axis=0).astype(np.float32)
+                if args.tumor_prior_type == "prob":
+                    if liver_prob is None:
+                        prior_full = liver_pred.astype(np.float32)
+                    else:
+                        prior_full = liver_prob.astype(np.float32)
+                else:
+                    prior_full = liver_pred.astype(np.float32)
 
-        vol = torch.from_numpy(in_roi[None, ...]).to(device)
+                prior_roi = prior_full[z0:z1+1, y0:y1+1, x0:x1+1][None, ...]  # (1,z,y,x)
+                in_roi = np.concatenate([img_roi, prior_roi], axis=0)  # (2,z,y,x)
 
-        prob_roi = sliding_window_prob(vol, model, patch_size, stride, num_classes=meta["num_classes"])
-        tumor_prob_roi = prob_roi[1].detach().cpu().numpy().astype(np.float32)
+            vol_roi = torch.from_numpy(in_roi[None, ...]).to(device)  # (1,C,z,y,x)
+            prob_roi = sliding_window_prob(vol_roi, model, patch_size, stride, num_classes=2, use_amp=use_amp)
+            prob_t = prob_roi[1].detach().cpu().numpy().astype(np.float32)  # (z,y,x)
 
-        # paste back to full volume prob
-        prob_full = np.zeros((Z, Y, X), dtype=np.float32)
-        prob_full[z0:z1+1, y0:y1+1, x0:x1+1] = tumor_prob_roi
+            tumor_prob = np.zeros((Z, Y, X), dtype=np.float32)
+            tumor_prob[z0:z1+1, y0:y1+1, x0:x1+1] = prob_t
 
-        pred_full = postprocess_tumor_prob(prob_full, liver_bbox_mask, cfg)
+            if args.no_postprocess:
+                tumor_pred = (tumor_prob >= 0.5).astype(np.uint8)
+            else:
+                tumor_pred = postprocess_tumor_prob(tumor_prob, liver_pred.astype(np.uint8), cfg).astype(np.uint8)
 
-        np.save(out_dir / f"{case_id}_tumor_pred.npy", pred_full.astype(np.uint8))
+        np.save(out_dir / f"{case_id}_tumor_pred.npy", tumor_pred.astype(np.uint8))
         if args.save_prob:
-            np.save(out_dir / f"{case_id}_tumor_prob.npy", prob_full.astype(np.float32))
+            np.save(out_dir / f"{case_id}_tumor_prob.npy", tumor_prob.astype(np.float32))
 
-    print("Done.")
+        if args.save_seg:
+            seg012 = liver_pred.astype(np.uint8)
+            seg012[tumor_pred > 0] = 2
+            np.save(out_dir / f"{case_id}_pred_seg.npy", seg012.astype(np.uint8))
+
+    print(f"[DONE] saved to: {out_dir}")
 
 
 if __name__ == "__main__":
