@@ -378,3 +378,188 @@ python compare.py \
   --max_cases 10 \
   --run_totalseg 
 ```
+
+---
+
+## Tumor 后处理升级（可运行版）
+
+当前 `src/tumor_postprocess.py` 已扩展为两层后处理：
+
+1. **基础后处理**
+   - 固定阈值或 hysteresis
+   - `min_cc`
+   - `tubular_aspect / tubular_thickness`
+
+2. **囊肿样假阳性过滤（single-phase）**
+   - 直接从预处理后的 `.b2nd` 和对应 `.pkl` 里恢复**近似 HU**
+   - 对每个 tumor 连通域联合判断：
+     - `median HU`
+     - `p95 HU`
+     - `std HU`
+     - `bbox axis ratio`
+     - `peak / mean tumor prob` 保护高置信真实肿瘤
+
+### 新增后处理参数
+
+```bash
+--use_cyst_filter 1 \
+--cyst_hu_median_max 20 \
+--cyst_hu_p95_max 35 \
+--cyst_hu_std_max 12 \
+--cyst_axis_ratio_max 2.5 \
+--cyst_score_min 3 \
+--cyst_min_voxels 50 \
+--cyst_peak_prob_protect 0.90 \
+--cyst_mean_prob_protect 0.75
+```
+
+说明：
+- 这里的 HU 不是原始 NIfTI 直接读出的 HU，而是根据 `preprocess_ct_data.py` 保存到 `.pkl` 里的 `nnunet_stats`，从归一化后的 `.b2nd` **近似反推**得到的 clipped-HU。
+- 对 simple cyst 这种“近水密度、均匀、规则”的假阳性抑制通常有效。
+- 默认仍可不启用；开启后建议先在 val 上调参。
+
+### 推荐的 val 调参流程
+
+先保存 liver 结果与 tumor prob：
+
+```bash
+python infer.py \
+  --preproc_dir $PREPROC_DIR \
+  --out_dir train_logs/eval_post_v3/pred_liver \
+  --ckpt_coarse train_logs/liver_coarse_v2/liver_best.pth \
+  --ckpt_refine train_logs/liver_refine_v2/liver_best.pth \
+  --patch_size 96 160 160 --stride 48 80 80 \
+  --bbox_margin 24 \
+  --thr 0.5 \
+  --save_prob
+
+python infer_tumor_full.py \
+  --preproc_dir $PREPROC_DIR \
+  --out_dir train_logs/eval_post_v3/tumor_prob \
+  --ckpt_tumor train_logs/tumor_mednext_v2/tumor_best.pth \
+  --liver_dir train_logs/eval_post_v3/pred_liver \
+  --patch_size 96 160 160 --stride 48 80 80 \
+  --bbox_margin 24 \
+  --no_postprocess \
+  --save_prob
+```
+
+然后自动搜索后处理参数（`fast` 预设已经会比较“无囊肿过滤”和“有囊肿过滤”）：
+
+```bash
+python tune_tumor_postprocess.py \
+  --preproc_dir $PREPROC_DIR \
+  --prob_dir train_logs/eval_post_v3/tumor_prob \
+  --liver_dir train_logs/eval_post_v3/pred_liver \
+  --split val --train_ratio 0.8 --seed 0 \
+  --metric weighted --alpha 0.7 \
+  --preset fast \
+  --out_json best_tumor_postprocess_v3.json
+```
+
+如果想细调囊肿过滤参数，改为 `custom`，例如：
+
+```bash
+python tune_tumor_postprocess.py \
+  --preproc_dir $PREPROC_DIR \
+  --prob_dir train_logs/eval_post_v3/tumor_prob \
+  --liver_dir train_logs/eval_post_v3/pred_liver \
+  --split val --train_ratio 0.8 --seed 0 \
+  --metric weighted --alpha 0.7 \
+  --preset custom \
+  --disable_hysteresis \
+  --disable_tubular \
+  --thr_list 0.35,0.4,0.425,0.45 \
+  --min_cc_list 20,50,100 \
+  --use_cyst_filter_list 0,1 \
+  --cyst_hu_median_max_list 18,20,25 \
+  --cyst_hu_p95_max_list 30,35,40 \
+  --cyst_hu_std_max_list 10,12,15 \
+  --cyst_axis_ratio_max_list 2.2,2.5,3.0 \
+  --cyst_score_min_list 3,4 \
+  --out_json best_tumor_postprocess_custom.json
+```
+
+### 使用最佳后处理在 val 上完整评估
+
+```bash
+python eval_tumor_full.py \
+  --preproc_dir $PREPROC_DIR \
+  --ckpt_tumor train_logs/tumor_mednext_v2/tumor_best.pth \
+  --liver_dir train_logs/eval_post_v3/pred_liver \
+  --out_dir train_logs/eval_post_v3/eval_tumor \
+  --split val --train_ratio 0.8 --seed 0 \
+  --patch_size 96 160 160 --stride 48 80 80 \
+  --bbox_margin 24 \
+  --postprocess_json train_logs/eval_post_v3/tumor_prob/best_tumor_postprocess_v3.json \
+  --save_npy
+```
+
+### 没有 JSON 时也可以直接手动启用囊肿过滤
+
+```bash
+python infer_tumor_full.py \
+  --preproc_dir $PREPROC_DIR \
+  --out_dir $OUT_SELF/pred_tumor \
+  --ckpt_tumor train_logs/tumor_mednext_v2/tumor_best.pth \
+  --liver_dir $OUT_SELF/pred_liver \
+  --patch_size 96 160 160 --stride 48 80 80 \
+  --bbox_margin 24 \
+  --thr 0.425 \
+  --min_cc 50 \
+  --use_cyst_filter 1 \
+  --cyst_hu_median_max 20 \
+  --cyst_hu_p95_max 35 \
+  --cyst_hu_std_max 12 \
+  --cyst_axis_ratio_max 2.5 \
+  --cyst_score_min 3 \
+  --cyst_min_voxels 50 \
+  --cyst_peak_prob_protect 0.90 \
+  --cyst_mean_prob_protect 0.75 \
+  --save_prob \
+  --save_seg
+```
+
+### 当前推荐默认值
+
+对于 LiTS / 单期增强 CT，建议先从下面这组起步：
+
+```json
+{
+  "thr": 0.425,
+  "use_hysteresis": false,
+  "min_cc": 50,
+  "tubular_aspect": 0.0,
+  "tubular_thickness": 0,
+  "use_cyst_filter": true,
+  "cyst_hu_median_max": 20.0,
+  "cyst_hu_p95_max": 35.0,
+  "cyst_hu_std_max": 12.0,
+  "cyst_axis_ratio_max": 2.5,
+  "cyst_score_min": 3,
+  "cyst_min_voxels": 50,
+  "cyst_peak_prob_protect": 0.90,
+  "cyst_mean_prob_protect": 0.75
+}
+```
+
+如果发现误删真实肿瘤：
+- 先提高 `cyst_score_min`
+- 或降低过滤强度（例如放宽 `cyst_hu_p95_max` / `cyst_hu_std_max`）
+- 或提高 `cyst_peak_prob_protect`
+
+# 新增脚本自动推理调参后处理：
+```bash
+# 在lits数据集上进行infer，tune以及使用最好的params进行eval
+bash run_tumor_pipeline_lits.sh infer
+bash run_tumor_pipeline_lits.sh tune
+bash run_tumor_pipeline_lits.sh eval
+# 在自建数据集上进行infer
+# 注意存在 unlabeled 和 labeled 两种
+bash run_selfdata_pipeline.sh all
+# 或者
+bash run_selfdata_pipeline.sh infer_liver
+bash run_selfdata_pipeline.sh infer_tumor
+bash run_selfdata_pipeline.sh export
+
+```

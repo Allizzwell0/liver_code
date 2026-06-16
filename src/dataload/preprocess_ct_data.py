@@ -132,6 +132,12 @@ def preprocess_one_case(
 
     # 1) 读取
     img = sitk.ReadImage(str(input_nrrd))
+    raw_meta = {
+        "raw_size_xyz": tuple(img.GetSize()),
+        "raw_spacing_xyz": tuple(img.GetSpacing()),
+        "raw_origin_xyz": tuple(img.GetOrigin()),
+        "raw_direction": tuple(img.GetDirection()),
+    }
     print("[INFO] original:")
     print("  size     :", img.GetSize())
     print("  spacing  :", img.GetSpacing())
@@ -142,7 +148,17 @@ def preprocess_one_case(
     if force_ras:
         img = reorient_to_ras(img)
         print("[INFO] after RAS reorient:")
+        print("  size     :", img.GetSize())
+        print("  spacing  :", img.GetSpacing())
+        print("  origin   :", img.GetOrigin())
         print("  direction:", img.GetDirection())
+
+    ras_meta = {
+        "ras_size_xyz": tuple(img.GetSize()),
+        "ras_spacing_xyz": tuple(img.GetSpacing()),
+        "ras_origin_xyz": tuple(img.GetOrigin()),
+        "ras_direction": tuple(img.GetDirection()),
+    }
 
     # 3) 重采样到 nnUNet spacing
     img_r = resample_to_spacing(img, target_spacing_zyx, is_seg=False)
@@ -176,14 +192,22 @@ def preprocess_one_case(
         "config": config,
         "target_spacing_zyx": tuple(target_spacing_zyx),
         "nnunet_stats": stats,
+        "force_ras": bool(force_ras),
 
-        # 关键：存“原始”和“预处理后”的 sitk 元信息
+        # 输入路径
         "orig_nrrd_path": str(input_nrrd),
+
+        # 原始输入几何信息（读取后、RAS 前）
+        **raw_meta,
+
+        # RAS 后几何信息；为了兼容旧脚本，orig_* 继续保存当前预处理参考图像的几何信息
+        **ras_meta,
         "orig_size_xyz": tuple(img.GetSize()),
         "orig_spacing_xyz": tuple(img.GetSpacing()),
         "orig_origin_xyz": tuple(img.GetOrigin()),
         "orig_direction": tuple(img.GetDirection()),
 
+        # 预处理空间几何信息
         "preproc_size_xyz": tuple(img_r.GetSize()),
         "preproc_spacing_xyz": tuple(img_r.GetSpacing()),
         "preproc_origin_xyz": tuple(img_r.GetOrigin()),

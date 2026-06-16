@@ -1,0 +1,17 @@
+numpy
+scipy
+pandas
+openpyxl
+scikit-learn
+joblib
+lifelines
+SimpleITK
+pyradiomics
+blosc2
+tqdm
+matplotlib
+imageio
+tensorboard
+# Install the CUDA-compatible torch/torchvision build manually when needed.
+# torch
+# torchvision

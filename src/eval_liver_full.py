@@ -200,7 +200,17 @@ def load_model(ckpt_path: str, device: torch.device) -> Tuple[torch.nn.Module, d
         mednext_expansion=mednext_expansion,
         mednext_blocks=mednext_blocks,
     ).to(device)
-    model.load_state_dict(ckpt["model_state"], strict=True)
+    sd = ckpt["model_state"]
+    if any(k.startswith("module.") for k in sd.keys()):
+        sd = {k.replace("module.", "", 1): v for k, v in sd.items()}
+    model_has_net = any(k.startswith("net.") for k in model.state_dict().keys())
+    sd_has_net = any(k.startswith("net.") for k in sd.keys())
+    if model_has_net and (not sd_has_net):
+        sd = {("net." + k): v for k, v in sd.items()}
+    elif (not model_has_net) and sd_has_net:
+        sd = {k.replace("net.", "", 1): v for k, v in sd.items()}
+
+    model.load_state_dict(sd, strict=True)
     model.eval()
     meta = {"in_channels": in_channels, "num_classes": num_classes, "use_coords": use_coords, "use_sdf_head": use_sdf_head}
     return model, meta

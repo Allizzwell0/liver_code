@@ -16,6 +16,7 @@ Key updates:
 from __future__ import annotations
 
 import argparse
+from contextlib import nullcontext
 import json
 from pathlib import Path
 from typing import Tuple, List, Optional
@@ -77,6 +78,15 @@ def get_logits(model_out):
     return model_out
 
 
+def autocast_cuda(enabled: bool):
+    if not enabled:
+        return nullcontext()
+    try:
+        return torch.amp.autocast(device_type="cuda", enabled=True)
+    except Exception:
+        return torch.cuda.amp.autocast(enabled=True)
+
+
 def pad_to_min(volume: torch.Tensor, patch: Tuple[int, int, int]) -> Tuple[torch.Tensor, Tuple[int, int, int]]:
     _, _, Z, Y, X = volume.shape
     pz, py, px = patch
@@ -113,7 +123,7 @@ def sliding_window_prob(volume, model, patch_size, stride, num_classes, use_amp:
         for y0 in y_starts:
             for x0 in x_starts:
                 patch = volume[:, :, z0:z0+pz, y0:y0+py, x0:x0+px]
-                with torch.amp.autocast('cuda', enabled=use_amp):
+                with autocast_cuda(use_amp):
                     out = model(patch)
                     logits = get_logits(out)
                     probs = torch.softmax(logits, dim=1)[0]

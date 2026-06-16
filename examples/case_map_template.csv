@@ -1,0 +1,2 @@
+case_id,ct_path,seg_path
+16197514,/path/to/16197514_CT.nrrd,/path/to/16197514_pred_seg.nrrd
